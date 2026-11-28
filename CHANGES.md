@@ -733,6 +733,15 @@ copyright notices and per-file license headers are **retained unchanged**; the l
     across the removal's NONE interlude) and a new `FILAMENT_PURGED` command that `LOAD_FILAMENT` calls after
     purging. The 60 mm is 2× a measured ~30 mm PLA→PETG colour transition; the purge code itself is
     **reviewed-and-reasoned, not yet field-exercised**. — 2026-09-26
+  - **Override resolution fixed — a `[filaments <NAME>]` override now resolves its base preset BEFORE applying
+    (host-side, `filaments.py`; SAFETY, no reflash).** `_normalise` previously tested `name in self.overrides` *before*
+    preset/alias resolution, so an override on an alias (`TPU`/`TPE`/`NYLON`/`POLYCARBONATE`) or a preset-prefixed name
+    (`PETG-CF`) silently **detached its base preset** — a flexible override dropped `is_flexible` True→False and `mvs`
+    2.5→12.0 (losing the slow load/unload cap and the capped PAUSE retract), and `PETG-CF` lost PETG's `bed 85`. The base
+    is now resolved first, so `[filaments TPU]` keeps `base=FLEX` / `mvs 2.5` / `is_flexible True` and `[filaments
+    PETG-CF]` keeps `bed 85`; an exact preset name and a truly novel name are unchanged. `available` now also lists the
+    aliases (**14 entries, was 10**) so the UI/LCD can offer `TPU`. Overlay `58590582a`, overlay-gated
+    (`filaments_test.py` 39/39); host-only, deployed by a repin. — 2026-11-28
 - Loadcell **pressure-advance bench probe** (`loadcell_pa_probe.py`): a calibration tool (enable temporarily
   in `printer.cfg`) that drives a slow→fast extrude step in air across a list of PA values and captures the
   HX717 nozzle-loadcell force, writing one CSV + a summary line per PA, to pick an optimal pressure-advance K.
