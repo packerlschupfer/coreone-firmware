@@ -233,13 +233,28 @@ class Filaments:
         name = re.sub(r'[^A-Za-z0-9+_-]', '', (raw or '').strip()).upper()
         if not name or name == NONE:
             return NONE, None
-        if name in self.overrides or name in PRESETS:
+        # ORDER IS LOAD-BEARING. This used to read `if name in self.overrides or name in
+        # PRESETS`, which made an override on a NON-preset name return itself as the base --
+        # and `params()` then found that base absent from PRESETS and never applied it. So
+        # `[filaments TPU] nozzle: 215` silently detached TPU from FLEX: is_flexible True->False
+        # (losing the slow load/unload cap AND the capped PAUSE retract) and mvs 2.5->12.0,
+        # ~5x over TPU's real limit. Same for `[filaments PETG-CF]`, which lost PETG's bed 85.
+        # The docstring at params() has always CLAIMED overrides layer onto the base preset;
+        # for alias and prefix names it did not. Resolve the base FIRST, then let params()
+        # layer overrides on top -- which is what it already does.
+        if name in PRESETS:
             return name, name
         if name in ALIASES:
             return name, ALIASES[name]
         cands = [p for p in PRESETS if name.startswith(p)]
         if cands:
             return name, max(cands, key=len)
+        # A wholly NOVEL override name has no base preset to inherit, so it keeps itself as
+        # base and params() gives it DEFAULTS + its own values. That is the mechanism working
+        # as intended -- but it means a FLEXIBLE material defined this way must set
+        # is_flexible and mvs explicitly, or it is handled as a rigid one.
+        if name in self.overrides:
+            return name, name
         return name, None
 
     def params(self, name):
@@ -570,7 +585,13 @@ class Filaments:
             'known': self.known(name),                                    # -> has_parameters
             'awaiting_material': (tool != NO_TOOL and self.swapped[tool]),  # -> must_declare_material
             'loaded': list(self.loaded),        # per-tool, INDX-ready
-            'available': sorted(set(list(PRESETS) + list(self.overrides))),
+            # ALIASES belong here: SET_FILAMENT TYPE=TPU has always worked, but TPU was
+            # absent from this list, so Mainsail's material panel and the LCD menu -- both
+            # of which render exactly this -- could not OFFER it. The list was claiming to
+            # be the selectable names while omitting valid ones. (Prefix matches like
+            # PETG-CF stay out: they are open-ended and cannot be enumerated.)
+            'available': sorted(set(list(PRESETS) + list(self.overrides)
+                                    + list(ALIASES))),
             'tools': self.tools,
             # Active tool's parameters, flattened for easy Jinja access.
             'nozzle': p['nozzle'],
