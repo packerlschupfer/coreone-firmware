@@ -689,6 +689,12 @@ copyright notices and per-file license headers are **retained unchanged**; the l
   is emitted across a non-working window (out-of-range / uncalibrated / the probe holding HX717
   channel A) — the new state is adopted silently, so a first-after-resume sample cannot fire a false
   runout mid-print. — 2026-09-26
+- **Ch-B filament-presence sample liveness (host-side, `hx71x_filament_sensor.py`; READ PATH only, no reflash).** Every
+  accepted channel-B sample is now timestamped; `get_status` exposes `sample_age` / `sample_stale` / `channel_active`
+  and `FSENSOR_READ` reports liveness — so a wedged or starved ch-B read (the 12:1 interleave stalling) is visible rather
+  than a stale value reading as current. ⚠ `filament_detected` / `enabled` still come straight from `RunoutHelper`, so
+  **runout / PAUSE behaviour is unchanged**. Overlay `6495aa6e2`, gated (31/31, 6 mutants killed); host-only, deployed by
+  a repin. — 2026-12-08
 - Loadcell-based extruder **clog / stuck-filament detection** (`estall_detect`; 5-tap FIR over the
   loadcell force stream). — 2026-06-28
   - **Shadow-telemetry histogram re-binned 80 → 2100 — the report percentiles were quantised into noise

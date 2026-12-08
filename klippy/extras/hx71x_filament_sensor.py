@@ -17,6 +17,19 @@ GAIN_CH_LOADCELL = 1     # HX717 channel A, gain 128 (probe)
 GAIN_CH_FILAMENT = 4     # HX717 channel B, gain 8 (filament sensor)
 FS_RAW_MIN = 2000        # below this -> sensor not connected
 FS_RAW_MAX = 2000000     # above this -> not connected / not calibrated
+
+# Liveness: how old self._last_median may get before a reader must treat it as STALE.
+# 🔑 WHY A FLAG AND NOT A RAISE. On 2026-12-08 this sensor served a value frozen 412 s
+# earlier and nothing anywhere could tell: _last_median was set but never TIMESTAMPED, so
+# "has a value" was indistinguishable from "is reporting reality". A reader cannot infer
+# liveness from the value, so the age must be published beside it.
+# 🔑 WHY NOT DERIVED FROM THE SAMPLE RATE. Channel B yields to channel A for the whole of
+# every probe/mesh (see _suspend), so a gap of many seconds is NORMAL and a rate-derived
+# threshold would false-alarm on every print. 5 s is ~1600 sample intervals at the HX717's
+# rate -- generous enough never to fire on scheduling jitter, tight enough that the 412 s
+# freeze above is caught on the first read. Consumers get the raw age too and may apply a
+# stricter threshold of their own; see channel_active to tell a yield from a fault.
+FS_STALE_S = 5.0
 FS_MIN_SEPARATION = 100  # |ins-nins| must exceed this to be a usable signal
 FS_CAL_DURATION = 1.0    # seconds of channel-B samples to average per capture
 
@@ -38,6 +51,7 @@ class HX71xFilamentSensor:
         self._discard = 0             # samples to drop after a channel switch
         self._median_buf = []
         self._last_median = None
+        self._last_sample_time = None   # reactor.monotonic() of _last_median; None = never
         # Calibration capture state (FSENSOR_CALIBRATE)
         self._cal_buf = []
         self._cal_collecting = False
@@ -46,7 +60,9 @@ class HX71xFilamentSensor:
         # Reuse the standard runout/insert + QUERY/SET machinery
         self._edge_gap = True         # see _eval_presence: no event until a working->working edge
         self.runout_helper = filament_switch_sensor.RunoutHelper(config)
-        self.get_status = self.runout_helper.get_status
+        # NB: NOT `self.get_status = ...` -- an instance attribute would SHADOW the
+        # get_status method defined below and silently drop the liveness fields.
+        self._rh_get_status = self.runout_helper.get_status
         # Wire up
         self.printer.register_event_handler("klippy:connect", self._handle_connect)
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
@@ -138,6 +154,7 @@ class HX71xFilamentSensor:
             median = sorted(self._median_buf)[len(self._median_buf) // 2]
         if median is not None:
             self._last_median = median
+            self._last_sample_time = self.reactor.monotonic()
             # Never let a presence-eval bug shut down the printer -- this runs on
             # the probe's shared batch stream.
             try:
@@ -145,6 +162,27 @@ class HX71xFilamentSensor:
             except Exception:
                 logging.exception("hx71x_filament_sensor: presence eval failed")
         return True
+
+    # --- liveness (read path only; never raises, never gates runout) ---
+    def _sample_age(self, eventtime=None):
+        """Seconds since the last accepted ch-B sample, or None if there has never been one."""
+        if self._last_sample_time is None:
+            return None
+        if eventtime is None:
+            eventtime = self.reactor.monotonic()
+        return max(0., eventtime - self._last_sample_time)
+
+    def get_status(self, eventtime):
+        # ADDITIVE ONLY. filament_detected/enabled come straight from RunoutHelper and are
+        # deliberately NOT overridden: presence drives the runout PAUSE action, and turning a
+        # stale read into "absent" would invent runouts. A reader that cares about liveness
+        # reads sample_age/sample_stale; one that does not is unaffected.
+        st = dict(self._rh_get_status(eventtime))
+        age = self._sample_age(eventtime)
+        st['sample_age'] = -1. if age is None else round(age, 3)
+        st['sample_stale'] = True if age is None else (age > FS_STALE_S)
+        st['channel_active'] = bool(self._active)
+        return st
 
     def _in_range(self, v):
         return v is not None and FS_RAW_MIN <= v <= FS_RAW_MAX
@@ -264,8 +302,25 @@ class HX71xFilamentSensor:
         else:
             raise gcmd.error("STATE must be NINS, INS, or SAVE")
 
+    def _liveness_text(self):
+        """One clause describing how live _last_median is. Never empty."""
+        age = self._sample_age()
+        if age is None:
+            return "no sample ever"
+        if age <= FS_STALE_S:
+            return "live, %.1fs ago" % (age,)
+        if not self._active:
+            # Expected: the probe owns ch A for the whole of a probe/mesh.
+            return ("%.0fs old -- ch B yielded to the loadcell probe, which is NORMAL "
+                    "during probing/mesh" % (age,))
+        # Active but no samples: this is the 2026-12-08 freeze, and it is a fault.
+        return ("STALE %.0fs while ch B is ACTIVE -- the sample stream has STOPPED and this "
+                "raw/present pair is a FROZEN value, not a reading. "
+                "`systemctl restart klipper` recovers it" % (age,))
+
     def cmd_FSENSOR_READ(self, gcmd):
         m = self._last_median
+        live = self._liveness_text()
         if m is None:
             gcmd.respond_info("filament sensor (HX717 ch B): no sample yet "
                               "(active=%s)" % (self._active,))
@@ -276,12 +331,13 @@ class HX71xFilamentSensor:
             gcmd.respond_info(
                 "filament sensor (HX717 ch B): raw=%d present=%s "
                 "(ins=%d nins=%d mid=%.0f hyst=%.0f)"
+                "  [%s]"
                 % (m, self.runout_helper.filament_present, self.fs_ref_ins,
-                   self.fs_ref_nins, mid, hyst))
+                   self.fs_ref_nins, mid, hyst, live))
         else:
             gcmd.respond_info(
                 "filament sensor (HX717 ch B): raw=%d -- NOT calibrated "
-                "(run FSENSOR_CALIBRATE with/without filament)" % (m,))
+                "(run FSENSOR_CALIBRATE with/without filament)  [%s]" % (m, live))
 
 
 def load_config_prefix(config):
